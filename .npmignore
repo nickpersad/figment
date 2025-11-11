@@ -1,0 +1,46 @@
+# Source files
+src/
+tests/
+docs/
+
+# Config files
+.env
+.env.example
+.env.*
+tsconfig.json
+vitest.config.ts
+playwright.config.ts
+eslint.config.js
+
+# Build artifacts
+*.tsbuildinfo
+
+# Testing
+coverage/
+test-results/
+playwright-report/
+.nyc_output/
+
+# Generated files
+generated/
+
+# Git
+.git/
+.gitignore
+.github/
+
+# IDE
+.vscode/
+.idea/
+
+# Logs
+logs/
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Misc
+TODO.md
+CONTRIBUTING.md

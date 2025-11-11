@@ -1,0 +1,163 @@
+name: Visual Regression Testing
+
+on:
+  pull_request:
+    paths:
+      - 'generated/**'
+      - 'src/components/**'
+  workflow_dispatch:
+    inputs:
+      figma_url:
+        description: 'Figma URL to test against'
+        required: true
+      implementation_url:
+        description: 'URL of implementation to test'
+        required: false
+        default: 'http://localhost:5173'
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  visual-regression:
+    name: Visual Regression Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Playwright browsers
+        run: npx playwright install --with-deps chromium firefox webkit
+
+      - name: Build project
+        run: npm run build
+
+      - name: Start dev server
+        run: |
+          npm run dev &
+          echo $! > .dev-server.pid
+
+          # Wait for server to be ready
+          timeout 30 bash -c 'until curl -s http://localhost:5173 > /dev/null; do sleep 1; done'
+
+      - name: Run visual regression tests
+        env:
+          FIGMA_ACCESS_TOKEN: ${{ secrets.FIGMA_ACCESS_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          # Find implementation plan
+          PLAN_FILE=$(find docs/implementation-plans -name "*-plan.json" | head -n 1)
+
+          if [ -z "$PLAN_FILE" ]; then
+            echo "No implementation plan found, skipping visual regression"
+            exit 0
+          fi
+
+          # Run validation with visual diff
+          npm run validate -- \
+            --plan "$PLAN_FILE" \
+            --url http://localhost:5173 \
+            --skip-accessibility \
+            --skip-responsive
+
+      - name: Stop dev server
+        if: always()
+        run: |
+          if [ -f .dev-server.pid ]; then
+            kill $(cat .dev-server.pid) || true
+          fi
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: visual-regression-screenshots
+          path: |
+            generated/reports/visual-diffs/**/*.png
+          retention-days: 30
+
+      - name: Upload visual diff report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: visual-diff-report
+          path: generated/reports/visual-diff-report.md
+          retention-days: 30
+
+      - name: Comment on PR with results
+        if: github.event_name == 'pull_request' && always()
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+
+            let comment = '## 🎨 Visual Regression Test Results\n\n';
+
+            try {
+              const report = fs.readFileSync('generated/reports/visual-diff-report.md', 'utf8');
+              comment += report;
+            } catch (error) {
+              comment += '⚠️ Visual regression report not available\n';
+            }
+
+            comment += '\n\n---\n*View detailed screenshots in the workflow artifacts*';
+
+            await github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: comment
+            });
+
+  playwright-tests:
+    name: Playwright E2E Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    strategy:
+      matrix:
+        browser: [chromium, firefox, webkit]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Playwright browser - ${{ matrix.browser }}
+        run: npx playwright install --with-deps ${{ matrix.browser }}
+
+      - name: Run Playwright tests
+        run: npm run test:visual
+        env:
+          BROWSER: ${{ matrix.browser }}
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-results-${{ matrix.browser }}
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 30

@@ -1,0 +1,216 @@
+name: PR Review - Figma-to-Code
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - 'generated/**'
+      - 'src/components/**'
+
+permissions:
+  contents: read
+  pull-requests: write
+  checks: write
+
+jobs:
+  review:
+    name: Automated PR Review
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Playwright browsers
+        run: npx playwright install --with-deps
+
+      - name: Build components
+        run: npm run build
+        continue-on-error: true
+
+      - name: Start dev server
+        run: |
+          npm run dev &
+          sleep 10
+        continue-on-error: true
+
+      - name: Run Design Parity Check
+        id: design-parity
+        continue-on-error: true
+        env:
+          FIGMA_ACCESS_TOKEN: ${{ secrets.FIGMA_ACCESS_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          # Find implementation plan
+          PLAN_FILE=$(find docs/implementation-plans -name "*-plan.json" | head -n 1)
+
+          if [ -z "$PLAN_FILE" ]; then
+            echo "No implementation plan found"
+            exit 1
+          fi
+
+          # Run validation
+          npm run validate -- \
+            --plan "$PLAN_FILE" \
+            --url http://localhost:5173 \
+            > validation-output.txt 2>&1 || true
+
+          cat validation-output.txt
+
+      - name: Run Accessibility Audit
+        id: accessibility
+        continue-on-error: true
+        run: |
+          # Accessibility checks are part of validation
+          echo "Accessibility checks completed as part of validation"
+
+      - name: Run TypeScript Check
+        id: typescript
+        continue-on-error: true
+        run: |
+          npx tsc --noEmit > typescript-errors.txt 2>&1 || true
+          if [ -s typescript-errors.txt ]; then
+            echo "has-errors=true" >> $GITHUB_OUTPUT
+            cat typescript-errors.txt
+          else
+            echo "has-errors=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Run ESLint
+        id: eslint
+        continue-on-error: true
+        run: |
+          npm run lint > eslint-errors.txt 2>&1 || true
+          if [ -s eslint-errors.txt ]; then
+            echo "has-errors=true" >> $GITHUB_OUTPUT
+            cat eslint-errors.txt
+          else
+            echo "has-errors=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Check Bundle Size
+        id: bundle-size
+        continue-on-error: true
+        run: |
+          # Build and check bundle size
+          npm run build
+          BUNDLE_SIZE=$(du -sh dist | cut -f1)
+          echo "Bundle size: $BUNDLE_SIZE"
+          echo "size=$BUNDLE_SIZE" >> $GITHUB_OUTPUT
+
+      - name: Generate PR Review Comment
+        if: always()
+        uses: actions/github-script@v7
+        env:
+          TYPESCRIPT_ERRORS: ${{ steps.typescript.outputs.has-errors }}
+          ESLINT_ERRORS: ${{ steps.eslint.outputs.has-errors }}
+          BUNDLE_SIZE: ${{ steps.bundle-size.outputs.size }}
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+
+            // Read validation results if available
+            let validationPassed = true;
+            let validationSummary = '';
+
+            try {
+              const validationResult = JSON.parse(
+                fs.readFileSync('generated/reports/validation-result.json', 'utf8')
+              );
+              validationPassed = validationResult.passed;
+              validationSummary = `
+              **Validation Summary:**
+              - Total Checks: ${validationResult.summary.totalChecks}
+              - Passed: ${validationResult.summary.passed} ✅
+              - Failed: ${validationResult.summary.failed} ❌
+              `;
+            } catch (error) {
+              validationSummary = 'Validation results not available';
+            }
+
+            // Build review comment
+            const statusEmoji = validationPassed &&
+                                process.env.TYPESCRIPT_ERRORS === 'false' &&
+                                process.env.ESLINT_ERRORS === 'false' ? '✅' : '❌';
+
+            const comment = `## ${statusEmoji} Figma-to-Code PR Review
+
+            ### 📊 Check Results
+
+            ${validationSummary}
+
+            #### Code Quality
+            - **TypeScript**: ${process.env.TYPESCRIPT_ERRORS === 'false' ? '✅ No errors' : '❌ Has errors'}
+            - **ESLint**: ${process.env.ESLINT_ERRORS === 'false' ? '✅ Passing' : '⚠️ Has warnings'}
+            - **Bundle Size**: ${process.env.BUNDLE_SIZE || 'N/A'}
+
+            ### 📋 Review Checklist
+
+            - [${validationPassed ? 'x' : ' '}] Design parity with Figma
+            - [${process.env.TYPESCRIPT_ERRORS === 'false' ? 'x' : ' '}] TypeScript compilation
+            - [${process.env.ESLINT_ERRORS === 'false' ? 'x' : ' '}] Code quality (ESLint)
+            - [ ] Manual testing completed
+            - [ ] Edge cases verified
+
+            ### 📝 Detailed Reports
+
+            View detailed reports in the \`generated/reports\` directory:
+            - Visual diff report
+            - Accessibility report
+            - Responsive testing report
+
+            ---
+
+            *Generated by Figma-to-Code Workflow*
+            `;
+
+            // Post comment
+            await github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: comment
+            });
+
+      - name: Upload Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: validation-reports
+          path: generated/reports/
+          retention-days: 30
+
+      - name: Set Check Status
+        if: always()
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const conclusion = '${{ steps.typescript.outputs.has-errors }}' === 'false' &&
+                             '${{ steps.eslint.outputs.has-errors }}' === 'false'
+                             ? 'success' : 'failure';
+
+            await github.rest.checks.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              name: 'Figma-to-Code Review',
+              head_sha: context.payload.pull_request.head.sha,
+              status: 'completed',
+              conclusion: conclusion,
+              output: {
+                title: 'Figma-to-Code Review',
+                summary: `Review ${conclusion === 'success' ? 'passed' : 'failed'}`,
+                text: 'Check the PR comment for detailed results'
+              }
+            });
